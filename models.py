@@ -27,3 +27,4 @@ class PRReviewObservation(Observation):
     step_count: int = Field(default=0, description="Current step")
     max_steps: int = Field(default=20, description="Max steps allowed")
     bugs_found_count: int = Field(default=0, description="Bugs reported so far")
+    grade_info: dict = Field(default_factory=dict, description="Grading results when episode ends")

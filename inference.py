@@ -150,9 +150,8 @@ def run_task(task_id: str, seed: int) -> dict:
             log_step(step=step, action=action_str, reward=reward, done=done, error=None)
 
             if done:
-                meta = obs.get("metadata", {})
-                grade = meta.get("grade", {})
-                score = grade.get("final_score", 0.0)
+                grade_info = obs.get("grade_info", {})
+                score = grade_info.get("final_score", 0.0)
         except Exception as exc:
             rewards.append(0.0)
             log_step(step=step, action=action_str, reward=0.0, done=False, error=str(exc))

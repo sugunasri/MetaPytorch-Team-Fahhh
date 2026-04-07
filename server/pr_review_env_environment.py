@@ -250,10 +250,10 @@ class PRReviewEnvironment(Environment):
         done = action.type == "finish_review" or _shared.env_state.step_count >= _shared.task["max_steps"]
         bugs_found = sum(1 for a in _shared.action_history if a["action"]["type"] in ("mark_bug", "suggest_fix"))
 
-        info = {}
+        grade_info = {}
         if done:
-            info["grade"] = grade_actions([a["action"] for a in _shared.action_history], gt)
-            info["cumulative_reward"] = round(_shared.cumulative_reward, 4)
+            grade_info = grade_actions([a["action"] for a in _shared.action_history], gt)
+            grade_info["cumulative_reward"] = round(_shared.cumulative_reward, 4)
 
         return PRReviewObservation(
             task_id=_shared.task_id, difficulty=_shared.task["difficulty"],
@@ -261,7 +261,7 @@ class PRReviewEnvironment(Environment):
             files=_shared.task["files"], prior_comments=_shared.task["prior_comments"],
             agent_actions=_shared.action_history, step_count=_shared.env_state.step_count,
             max_steps=_shared.task["max_steps"], bugs_found_count=bugs_found,
-            done=done, reward=reward, metadata=info,
+            done=done, reward=reward, grade_info=grade_info,
         )
 
     @property
