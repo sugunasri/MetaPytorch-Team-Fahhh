@@ -165,6 +165,20 @@ def grade_actions(actions, ground_truth):
     }
 
 
+# ── Shared global state (framework creates new env per HTTP request) ────────
+
+class _SharedState:
+    def __init__(self):
+        self.task = TASKS["easy_001"]
+        self.task_id = "easy_001"
+        self.env_state = State(episode_id=str(uuid4()), step_count=0)
+        self.matched_bugs: set = set()
+        self.cumulative_reward = 0.0
+        self.action_history: list = []
+
+_shared = _SharedState()
+
+
 # ── Environment ─────────────────────────────────────────────────────────────
 
 class PRReviewEnvironment(Environment):
@@ -173,33 +187,34 @@ class PRReviewEnvironment(Environment):
     SUPPORTS_CONCURRENT_SESSIONS: bool = True
 
     def __init__(self):
-        self._state = State(episode_id=str(uuid4()), step_count=0)
-        self._task = None
-        self._matched_bugs: set = set()
-        self._cumulative_reward = 0.0
-        self._action_history: list = []
-        self._obs = None
+        pass
 
-    def reset(self, task_id: str = "easy_001") -> PRReviewObservation:
-        task = TASKS.get(task_id, TASKS["easy_001"])
-        self._task = task
-        self._task_id = task_id
-        self._state = State(episode_id=str(uuid4()), step_count=0)
-        self._matched_bugs = set()
-        self._cumulative_reward = 0.0
-        self._action_history = []
+    def reset(self, seed: int = None, episode_id: str = None) -> PRReviewObservation:
+        # Cycle through tasks based on seed, or default to easy_001
+        task_ids = list(TASKS.keys())
+        if seed is not None and 0 <= seed < len(task_ids):
+            tid = task_ids[seed]
+        else:
+            tid = "easy_001"
 
-        self._obs = PRReviewObservation(
-            task_id=task_id, difficulty=task["difficulty"],
+        task = TASKS[tid]
+        _shared.task = task
+        _shared.task_id = tid
+        _shared.env_state = State(episode_id=episode_id or str(uuid4()), step_count=0)
+        _shared.matched_bugs = set()
+        _shared.cumulative_reward = 0.0
+        _shared.action_history = []
+
+        return PRReviewObservation(
+            task_id=tid, difficulty=task["difficulty"],
             pr_title=task["pr_title"], pr_description=task["pr_description"],
             files=task["files"], prior_comments=task["prior_comments"],
             agent_actions=[], step_count=0, max_steps=task["max_steps"],
             bugs_found_count=0, done=False, reward=0.0,
         )
-        return self._obs
 
     def step(self, action: PRReviewAction) -> PRReviewObservation:
-        gt = self._task["ground_truth"]
+        gt = _shared.task["ground_truth"]
         act = {"type": action.type, "file": action.file, "line": action.line,
                "description": action.description, "fix_patch": action.fix_patch, "severity": action.severity}
 
@@ -207,13 +222,13 @@ class PRReviewEnvironment(Environment):
         if action.type == "add_comment":
             reward = 0.05
         elif action.type == "finish_review":
-            missed = len(gt) - len(self._matched_bugs)
-            steps_pct = self._state.step_count / self._task["max_steps"]
+            missed = len(gt) - len(_shared.matched_bugs)
+            steps_pct = _shared.env_state.step_count / _shared.task["max_steps"]
             reward = round(-0.15 * missed + max(0, 0.15 * (1 - steps_pct)), 4)
         elif action.type in ("mark_bug", "suggest_fix"):
             best_idx, best_r = -1, 0.0
             for idx, bug in enumerate(gt):
-                if idx in self._matched_bugs:
+                if idx in _shared.matched_bugs:
                     continue
                 if _bug_matches(action.file, action.line, bug):
                     r = 0.3 + 0.1 * bug["difficulty"]
@@ -223,33 +238,32 @@ class PRReviewEnvironment(Environment):
                     if r > best_r:
                         best_idx, best_r = idx, r
             if best_idx >= 0:
-                self._matched_bugs.add(best_idx)
+                _shared.matched_bugs.add(best_idx)
                 reward = round(best_r, 4)
             else:
                 reward = -0.2
 
-        self._cumulative_reward += reward
-        self._state.step_count += 1
-        self._action_history.append({"step": self._state.step_count, "action": act, "reward": reward, "cumulative_reward": round(self._cumulative_reward, 4)})
+        _shared.cumulative_reward += reward
+        _shared.env_state.step_count += 1
+        _shared.action_history.append({"step": _shared.env_state.step_count, "action": act, "reward": reward, "cumulative_reward": round(_shared.cumulative_reward, 4)})
 
-        done = action.type == "finish_review" or self._state.step_count >= self._task["max_steps"]
-        bugs_found = sum(1 for a in self._action_history if a["action"]["type"] in ("mark_bug", "suggest_fix"))
+        done = action.type == "finish_review" or _shared.env_state.step_count >= _shared.task["max_steps"]
+        bugs_found = sum(1 for a in _shared.action_history if a["action"]["type"] in ("mark_bug", "suggest_fix"))
 
         info = {}
         if done:
-            info["grade"] = grade_actions([a["action"] for a in self._action_history], gt)
-            info["cumulative_reward"] = round(self._cumulative_reward, 4)
+            info["grade"] = grade_actions([a["action"] for a in _shared.action_history], gt)
+            info["cumulative_reward"] = round(_shared.cumulative_reward, 4)
 
-        self._obs = PRReviewObservation(
-            task_id=self._task_id, difficulty=self._task["difficulty"],
-            pr_title=self._task["pr_title"], pr_description=self._task["pr_description"],
-            files=self._task["files"], prior_comments=self._task["prior_comments"],
-            agent_actions=self._action_history, step_count=self._state.step_count,
-            max_steps=self._task["max_steps"], bugs_found_count=bugs_found,
+        return PRReviewObservation(
+            task_id=_shared.task_id, difficulty=_shared.task["difficulty"],
+            pr_title=_shared.task["pr_title"], pr_description=_shared.task["pr_description"],
+            files=_shared.task["files"], prior_comments=_shared.task["prior_comments"],
+            agent_actions=_shared.action_history, step_count=_shared.env_state.step_count,
+            max_steps=_shared.task["max_steps"], bugs_found_count=bugs_found,
             done=done, reward=reward, metadata=info,
         )
-        return self._obs
 
     @property
     def state(self) -> State:
-        return self._state
+        return _shared.env_state
