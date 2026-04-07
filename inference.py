@@ -22,14 +22,18 @@ SUCCESS_SCORE_THRESHOLD = 0.1
 client = OpenAI(base_url=API_BASE_URL, api_key=HF_TOKEN)
 
 SYSTEM_PROMPT = textwrap.dedent("""
-    You are an expert code reviewer reviewing a pull request for bugs.
-    Respond with a single JSON object (no markdown) matching one of:
+    You are an expert code reviewer. You review pull requests and identify bugs.
+    You MUST respond with a single JSON object (no markdown) matching one of:
     - {"type":"mark_bug","file":"<filename>","line":<int>,"description":"<issue>","severity":"<critical|high|medium|low|info>"}
     - {"type":"suggest_fix","file":"<filename>","line":<int>,"description":"<issue>","fix_patch":"<fix>","severity":"<critical|high|medium|low|info>"}
     - {"type":"add_comment","description":"<feedback>"}
     - {"type":"finish_review"}
-    RULES: Never repeat a bug. Check prior actions. Find ALL bugs before finishing.
-    Prefer suggest_fix. Set severity accurately. JSON only.
+    RULES:
+    1. NEVER report the same bug twice. Check your previous actions.
+    2. Look for: security flaws, logic errors, race conditions, edge cases, performance issues.
+    3. Prefer suggest_fix over mark_bug. Set severity accurately.
+    4. Call finish_review only after finding all bugs.
+    Respond with JSON only.
 """).strip()
 
 
@@ -58,7 +62,7 @@ def build_user_prompt(obs: dict, step: int) -> str:
             loc = f" ({c.get('file','')}:{c.get('line','')})" if c.get("file") else ""
             parts.append(f"- {c['author']}{loc}: {c['body']}")
     if obs.get("agent_actions"):
-        parts.append("\n## YOUR PREVIOUS ACTIONS (DO NOT REPEAT):\n")
+        parts.append(f"\n## YOUR PREVIOUS ACTIONS (DO NOT REPEAT):\n")
         reported = []
         for a in obs["agent_actions"]:
             act = a["action"]
@@ -93,27 +97,36 @@ def parse_action(text: str) -> dict:
 
 
 def get_model_action(obs: dict, step: int) -> dict:
-    try:
-        resp = client.chat.completions.create(
-            model=MODEL_NAME,
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": build_user_prompt(obs, step)},
-            ],
-            temperature=TEMPERATURE,
-            max_tokens=MAX_TOKENS,
-            stream=False,
-        )
-        return parse_action(resp.choices[0].message.content or "")
-    except Exception as exc:
-        print(f"[DEBUG] Model request failed: {exc}", flush=True)
-        return {"type": "finish_review"}
+    import time
+    for attempt in range(5):
+        try:
+            resp = client.chat.completions.create(
+                model=MODEL_NAME,
+                messages=[
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": build_user_prompt(obs, step)},
+                ],
+                temperature=TEMPERATURE,
+                max_tokens=MAX_TOKENS,
+                stream=False,
+            )
+            return parse_action(resp.choices[0].message.content or "")
+        except Exception as exc:
+            err_str = str(exc)
+            if "429" in err_str or "rate" in err_str.lower() or "quota" in err_str.lower():
+                wait = 15 * (attempt + 1)
+                print(f"[DEBUG] Rate limited, waiting {wait}s (attempt {attempt+1}/5)", flush=True)
+                time.sleep(wait)
+            else:
+                print(f"[DEBUG] Model request failed: {exc}", flush=True)
+                return {"type": "finish_review"}
+    print("[DEBUG] All retries exhausted", flush=True)
+    return {"type": "finish_review"}
 
 
 def run_task(task_id: str, seed: int) -> dict:
     log_start(task=task_id, env=BENCHMARK, model=MODEL_NAME)
 
-    # Reset via OpenEnv framework format
     r = requests.post(f"{ENV_URL}/reset", json={"seed": seed})
     r.raise_for_status()
     resp = r.json()
