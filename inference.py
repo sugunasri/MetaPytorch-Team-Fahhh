@@ -1,17 +1,21 @@
-"""Inference script: LLM-driven PR review agent with reproducible baseline scores."""
+"""Inference script: LLM-driven PR review agent. Works with any OpenAI-compatible API.
+
+Supported providers (set via env vars):
+  Groq (free):    OPENAI_BASE_URL=https://api.groq.com/openai/v1  OPENAI_API_KEY=gsk_...  MODEL_NAME=llama-3.3-70b-versatile
+  OpenAI:         OPENAI_API_KEY=sk-...  MODEL_NAME=gpt-4o-mini
+  Together AI:    OPENAI_BASE_URL=https://api.together.xyz/v1  OPENAI_API_KEY=...  MODEL_NAME=meta-llama/Llama-3-70b-chat-hf
+"""
 import os
 import json
 import requests
 from openai import OpenAI
 
 API_BASE_URL = os.environ.get("API_BASE_URL", "http://localhost:7860")
-MODEL_NAME = os.environ.get("MODEL_NAME", "gpt-4o-mini")
-HF_TOKEN = os.environ.get("HF_TOKEN", "")
-OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", HF_TOKEN)
+MODEL_NAME = os.environ.get("MODEL_NAME", "llama-3.3-70b-versatile")
 
 client = OpenAI(
-    base_url=os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
-    api_key=OPENAI_API_KEY,
+    base_url=os.environ.get("OPENAI_BASE_URL", "https://api.groq.com/openai/v1"),
+    api_key=os.environ.get("OPENAI_API_KEY", ""),
 )
 
 SYSTEM_PROMPT = """You are an expert code reviewer. You review pull requests and identify bugs.
@@ -20,16 +24,15 @@ You MUST respond with a single JSON object (no markdown, no extra text) matching
 - {"type":"mark_bug","file":"<filename>","line":<int>,"description":"<what's wrong>","severity":"<critical|high|medium|low|info>"}
 - {"type":"suggest_fix","file":"<filename>","line":<int>,"description":"<what's wrong>","fix_patch":"<corrected code>","severity":"<critical|high|medium|low|info>"}
 - {"type":"add_comment","description":"<general feedback>"}
-- {"type":"request_context","file":"<filename>","line":<int>}
 - {"type":"finish_review"}
 
-Strategy:
-1. Carefully read all diffs and prior comments
-2. Identify ALL bugs before finishing - check for: security flaws, logic errors, race conditions, edge cases, performance issues
-3. For each bug, prefer suggest_fix over mark_bug when you can provide a fix
-4. Set severity accurately: critical (security/data loss), high (broken logic), medium (edge cases), low (style), info (notes)
-5. Call finish_review only after you've found all bugs
-6. Do NOT repeat bugs you already reported (check your prior actions)
+CRITICAL RULES:
+1. NEVER report the same bug twice. Check "Your Actions So Far" before each action.
+2. If a bug at a file:line was already reported, move on to find a DIFFERENT bug.
+3. Look for ALL categories: security flaws, logic errors, race conditions, edge cases, off-by-one errors, performance issues.
+4. Prefer suggest_fix over mark_bug when you can provide corrected code.
+5. Set severity: critical (security/data loss), high (broken logic), medium (edge cases), low (style).
+6. Call finish_review ONLY after finding all bugs. Do NOT finish early.
 
 Respond with JSON only. No explanation outside the JSON."""
 
@@ -44,19 +47,25 @@ def build_user_prompt(obs: dict) -> str:
             loc = f" ({c['file']}:{c['line']})" if c.get("file") else ""
             parts.append(f"- **{c['author']}**{loc}: {c['body']}")
     if obs["agent_actions"]:
-        parts.append(f"\n## Your Actions So Far ({len(obs['agent_actions'])}):\n")
+        parts.append(f"\n## YOUR PREVIOUS ACTIONS (DO NOT REPEAT THESE):\n")
+        reported = []
         for a in obs["agent_actions"]:
             act = a["action"]
             loc = f" {act.get('file','')}:{act.get('line','')}" if act.get("file") else ""
-            parts.append(f"- Step {a['step']}: **{act['type']}**{loc} → reward={a['reward']}")
-    parts.append(f"\n**Step {obs['step_count'] + 1}/{obs['max_steps']}** | Bugs found: {obs['bugs_found_count']} | Time remaining: {obs['time_remaining_pct']:.0%}")
-    parts.append("\nWhat is your next action? Respond with a single JSON object.")
+            reward_note = "CORRECT" if a["reward"] > 0 else "WRONG/DUPLICATE"
+            parts.append(f"- Step {a['step']}: {act['type']}{loc} - {reward_note} (reward={a['reward']})")
+            if act.get("file") and act.get("line"):
+                reported.append(f"{act['file']}:{act['line']}")
+        if reported:
+            parts.append(f"\nAlready reported locations: {', '.join(reported)}")
+            parts.append("You MUST find a bug at a DIFFERENT file:line than the ones above.")
+    parts.append(f"\n**Step {obs['step_count'] + 1}/{obs['max_steps']}** | Bugs found: {obs['bugs_found_count']}")
+    parts.append("\nFind the NEXT unreported bug, or finish_review if you've found them all. JSON only:")
     return "\n".join(parts)
 
 
 def parse_action(text: str) -> dict:
     text = text.strip()
-    # Strip markdown code fences
     if text.startswith("```"):
         lines = text.split("\n")
         lines = [l for l in lines if not l.strip().startswith("```")]
@@ -64,7 +73,6 @@ def parse_action(text: str) -> dict:
     try:
         return json.loads(text)
     except json.JSONDecodeError:
-        # Try to extract JSON from the text
         start = text.find("{")
         end = text.rfind("}") + 1
         if start >= 0 and end > start:
@@ -82,7 +90,7 @@ def call_llm(obs: dict) -> dict:
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": build_user_prompt(obs)},
         ],
-        temperature=0.1,
+        temperature=0.2,
         max_tokens=512,
     )
     return parse_action(resp.choices[0].message.content)
@@ -97,9 +105,20 @@ def run_task(task_id: str) -> dict:
     obs = r.json()
 
     step_count = 0
+    info = {}
+    seen_actions = set()
+
     while not obs.get("done", False):
         action = call_llm(obs)
         step_count += 1
+
+        # Client-side dedup: if same file:line reported twice, force finish
+        action_key = f"{action.get('file')}:{action.get('line')}:{action.get('type')}"
+        if action_key in seen_actions and action.get("type") in ("mark_bug", "suggest_fix"):
+            print(f"[STEP] task={task_id} step={step_count} DEDUP detected, forcing finish_review")
+            action = {"type": "finish_review"}
+        seen_actions.add(action_key)
+
         print(f"[STEP] task={task_id} step={step_count} action={json.dumps(action)}")
 
         r = requests.post(f"{API_BASE_URL}/step", json=action)
