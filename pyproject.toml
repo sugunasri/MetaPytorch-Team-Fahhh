@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=45", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openenv-pr_review_env"
+version = "0.1.0"
+description = "PR Code Review environment for OpenEnv - AI agent identifies bugs and suggests fixes"
+requires-python = ">=3.10"
+dependencies = [
+    "openenv-core[core]>=0.2.2",
+]
+
+[project.scripts]
+server = "pr_review_env.server.app:main"
+
+[tool.setuptools]
+include-package-data = true
+packages = ["pr_review_env", "pr_review_env.server"]
+package-dir = { "pr_review_env" = ".", "pr_review_env.server" = "server" }

@@ -1,66 +1,81 @@
-"""Inference script: LLM-driven PR review agent. Works with any OpenAI-compatible API.
+"""Baseline inference script for PR Review Environment.
 
-Supported providers (set via env vars):
-  Groq (free):    OPENAI_BASE_URL=https://api.groq.com/openai/v1  OPENAI_API_KEY=gsk_...  MODEL_NAME=llama-3.3-70b-versatile
-  OpenAI:         OPENAI_API_KEY=sk-...  MODEL_NAME=gpt-4o-mini
-  Together AI:    OPENAI_BASE_URL=https://api.together.xyz/v1  OPENAI_API_KEY=...  MODEL_NAME=meta-llama/Llama-3-70b-chat-hf
+Uses OpenAI client with API_BASE_URL, MODEL_NAME, HF_TOKEN as required.
+Emits strict [START], [STEP], [END] structured logs.
 """
 import os
 import json
+import textwrap
 import requests
+from typing import Optional, List
 from openai import OpenAI
 
-API_BASE_URL = os.environ.get("API_BASE_URL", "http://localhost:7860")
-MODEL_NAME = os.environ.get("MODEL_NAME", "llama-3.3-70b-versatile")
+API_BASE_URL = os.getenv("API_BASE_URL") or "https://api.groq.com/openai/v1"
+MODEL_NAME = os.getenv("MODEL_NAME") or "llama-3.3-70b-versatile"
+HF_TOKEN = os.getenv("HF_TOKEN") or ""
+ENV_URL = os.getenv("ENV_URL") or "https://sugunasri-pr-review-env.hf.space"
+TASK_NAME = os.getenv("PR_REVIEW_ENV_TASK", "easy_001")
+BENCHMARK = os.getenv("PR_REVIEW_ENV_BENCHMARK", "pr_review_env")
+MAX_STEPS = 25
+TEMPERATURE = 0.2
+MAX_TOKENS = 512
 
-client = OpenAI(
-    base_url=os.environ.get("OPENAI_BASE_URL", "https://api.groq.com/openai/v1"),
-    api_key=os.environ.get("OPENAI_API_KEY", ""),
-)
+client = OpenAI(base_url=API_BASE_URL, api_key=HF_TOKEN)
 
-SYSTEM_PROMPT = """You are an expert code reviewer. You review pull requests and identify bugs.
+SYSTEM_PROMPT = textwrap.dedent("""
+    You are an expert code reviewer. You review pull requests and identify bugs.
+    You MUST respond with a single JSON object (no markdown) matching one of:
+    - {"type":"mark_bug","file":"<filename>","line":<int>,"description":"<what's wrong>","severity":"<critical|high|medium|low|info>"}
+    - {"type":"suggest_fix","file":"<filename>","line":<int>,"description":"<what's wrong>","fix_patch":"<corrected code>","severity":"<critical|high|medium|low|info>"}
+    - {"type":"add_comment","description":"<general feedback>"}
+    - {"type":"finish_review"}
+    RULES:
+    1. NEVER report the same bug twice. Check your previous actions.
+    2. Look for: security flaws, logic errors, race conditions, edge cases, performance issues.
+    3. Prefer suggest_fix over mark_bug. Set severity accurately.
+    4. Call finish_review only after finding all bugs.
+    Respond with JSON only.
+""").strip()
 
-You MUST respond with a single JSON object (no markdown, no extra text) matching one of:
-- {"type":"mark_bug","file":"<filename>","line":<int>,"description":"<what's wrong>","severity":"<critical|high|medium|low|info>"}
-- {"type":"suggest_fix","file":"<filename>","line":<int>,"description":"<what's wrong>","fix_patch":"<corrected code>","severity":"<critical|high|medium|low|info>"}
-- {"type":"add_comment","description":"<general feedback>"}
-- {"type":"finish_review"}
 
-CRITICAL RULES:
-1. NEVER report the same bug twice. Check "Your Actions So Far" before each action.
-2. If a bug at a file:line was already reported, move on to find a DIFFERENT bug.
-3. Look for ALL categories: security flaws, logic errors, race conditions, edge cases, off-by-one errors, performance issues.
-4. Prefer suggest_fix over mark_bug when you can provide corrected code.
-5. Set severity: critical (security/data loss), high (broken logic), medium (edge cases), low (style).
-6. Call finish_review ONLY after finding all bugs. Do NOT finish early.
+def log_start(task: str, env: str, model: str) -> None:
+    print(f"[START] task={task} env={env} model={model}", flush=True)
 
-Respond with JSON only. No explanation outside the JSON."""
+
+def log_step(step: int, action: str, reward: float, done: bool, error: Optional[str]) -> None:
+    error_val = error if error else "null"
+    done_val = str(done).lower()
+    print(f"[STEP] step={step} action={action} reward={reward:.2f} done={done_val} error={error_val}", flush=True)
+
+
+def log_end(success: bool, steps: int, score: float, rewards: List[float]) -> None:
+    rewards_str = ",".join(f"{r:.2f}" for r in rewards)
+    print(f"[END] success={str(success).lower()} steps={steps} score={score:.3f} rewards={rewards_str}", flush=True)
 
 
 def build_user_prompt(obs: dict) -> str:
-    parts = [f"# PR: {obs['pr_title']}\n**Difficulty:** {obs['difficulty']}\n{obs['pr_description']}\n"]
+    parts = [f"# PR: {obs['pr_title']}\nDifficulty: {obs['difficulty']}\n{obs['pr_description']}\n"]
     for f in obs["files"]:
-        parts.append(f"## File: {f['filename']} ({f['language']}, {f['line_count']} lines)\n```\n{f['full_content']}\n```\n**Diff:**\n```diff\n{f['diff']}\n```\n")
-    if obs["prior_comments"]:
-        parts.append("## Prior Review Comments:\n")
+        parts.append(f"## File: {f['filename']} ({f['language']}, {f['line_count']} lines)\n```\n{f['full_content']}\n```\n")
+    if obs.get("prior_comments"):
+        parts.append("## Prior Comments:\n")
         for c in obs["prior_comments"]:
-            loc = f" ({c['file']}:{c['line']})" if c.get("file") else ""
-            parts.append(f"- **{c['author']}**{loc}: {c['body']}")
-    if obs["agent_actions"]:
-        parts.append(f"\n## YOUR PREVIOUS ACTIONS (DO NOT REPEAT THESE):\n")
+            loc = f" ({c.get('file','')}:{c.get('line','')})" if c.get("file") else ""
+            parts.append(f"- {c['author']}{loc}: {c['body']}")
+    if obs.get("agent_actions"):
+        parts.append(f"\n## YOUR PREVIOUS ACTIONS (DO NOT REPEAT):\n")
         reported = []
         for a in obs["agent_actions"]:
             act = a["action"]
             loc = f" {act.get('file','')}:{act.get('line','')}" if act.get("file") else ""
-            reward_note = "CORRECT" if a["reward"] > 0 else "WRONG/DUPLICATE"
-            parts.append(f"- Step {a['step']}: {act['type']}{loc} - {reward_note} (reward={a['reward']})")
+            rn = "CORRECT" if a["reward"] > 0 else "WRONG"
+            parts.append(f"- Step {a['step']}: {act['type']}{loc} - {rn} (reward={a['reward']})")
             if act.get("file") and act.get("line"):
                 reported.append(f"{act['file']}:{act['line']}")
         if reported:
-            parts.append(f"\nAlready reported locations: {', '.join(reported)}")
-            parts.append("You MUST find a bug at a DIFFERENT file:line than the ones above.")
-    parts.append(f"\n**Step {obs['step_count'] + 1}/{obs['max_steps']}** | Bugs found: {obs['bugs_found_count']}")
-    parts.append("\nFind the NEXT unreported bug, or finish_review if you've found them all. JSON only:")
+            parts.append(f"\nAlready reported: {', '.join(reported)}. Find DIFFERENT bugs.")
+    parts.append(f"\nStep {obs['step_count'] + 1}/{obs['max_steps']} | Bugs found: {obs['bugs_found_count']}")
+    parts.append("Next action? JSON only:")
     return "\n".join(parts)
 
 
@@ -73,93 +88,102 @@ def parse_action(text: str) -> dict:
     try:
         return json.loads(text)
     except json.JSONDecodeError:
-        start = text.find("{")
-        end = text.rfind("}") + 1
-        if start >= 0 and end > start:
+        s, e = text.find("{"), text.rfind("}") + 1
+        if s >= 0 and e > s:
             try:
-                return json.loads(text[start:end])
+                return json.loads(text[s:e])
             except json.JSONDecodeError:
                 pass
         return {"type": "add_comment", "description": text[:200]}
 
 
-def call_llm(obs: dict) -> dict:
-    resp = client.chat.completions.create(
-        model=MODEL_NAME,
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": build_user_prompt(obs)},
-        ],
-        temperature=0.2,
-        max_tokens=512,
-    )
-    return parse_action(resp.choices[0].message.content)
+def get_model_action(obs: dict) -> dict:
+    try:
+        resp = client.chat.completions.create(
+            model=MODEL_NAME,
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": build_user_prompt(obs)},
+            ],
+            temperature=TEMPERATURE,
+            max_tokens=MAX_TOKENS,
+            stream=False,
+        )
+        return parse_action(resp.choices[0].message.content or "")
+    except Exception as exc:
+        print(f"[DEBUG] Model request failed: {exc}", flush=True)
+        return {"type": "finish_review"}
 
 
 def run_task(task_id: str) -> dict:
-    print(f"\n{'='*60}")
-    print(f"[START] task={task_id}")
+    log_start(task=task_id, env=BENCHMARK, model=MODEL_NAME)
 
-    r = requests.post(f"{API_BASE_URL}/reset", json={"task_id": task_id})
+    r = requests.post(f"{ENV_URL}/reset", json={"task_id": task_id})
     r.raise_for_status()
     obs = r.json()
 
-    step_count = 0
+    rewards = []
+    seen = set()
+    step = 0
+    done = False
     info = {}
-    seen_actions = set()
 
-    while not obs.get("done", False):
-        action = call_llm(obs)
-        step_count += 1
+    while not done and step < MAX_STEPS:
+        action = get_model_action(obs)
 
-        # Client-side dedup: if same file:line reported twice, force finish
-        action_key = f"{action.get('file')}:{action.get('line')}:{action.get('type')}"
-        if action_key in seen_actions and action.get("type") in ("mark_bug", "suggest_fix"):
-            print(f"[STEP] task={task_id} step={step_count} DEDUP detected, forcing finish_review")
+        # Dedup
+        akey = f"{action.get('file')}:{action.get('line')}:{action.get('type')}"
+        if akey in seen and action.get("type") in ("mark_bug", "suggest_fix"):
             action = {"type": "finish_review"}
-        seen_actions.add(action_key)
+        seen.add(akey)
 
-        print(f"[STEP] task={task_id} step={step_count} action={json.dumps(action)}")
+        step += 1
+        action_str = json.dumps(action, separators=(",", ":"))
 
-        r = requests.post(f"{API_BASE_URL}/step", json=action)
-        r.raise_for_status()
-        result = r.json()
+        try:
+            r = requests.post(f"{ENV_URL}/step", json=action)
+            r.raise_for_status()
+            result = r.json()
 
-        obs = result["observation"]
-        reward = result["reward"]
-        done = result["done"]
-        info = result.get("info", {})
+            obs_data = result.get("observation", result)
+            reward = obs_data.get("reward", 0.0)
+            done = obs_data.get("done", False)
+            info = obs_data.get("metadata", {})
+            obs = obs_data
+            rewards.append(reward)
 
-        print(f"[STEP] task={task_id} step={step_count} reward={reward['value']} done={done}")
+            log_step(step=step, action=action_str, reward=reward, done=done, error=None)
+        except Exception as exc:
+            rewards.append(0.0)
+            log_step(step=step, action=action_str, reward=0.0, done=False, error=str(exc))
 
-        if done:
-            if "grade" in info:
-                g = info["grade"]
-                print(f"[STEP] task={task_id} GRADE: final_score={g['final_score']} "
-                      f"precision={g['precision']} recall={g['recall']} f1={g['f1']} "
-                      f"fix_score={g['fix_score']} severity_acc={g['severity_accuracy']}")
-            break
+    grade = info.get("grade", {})
+    score = grade.get("final_score", 0.0)
+    success = score > 0.1
 
-    print(f"[END] task={task_id}")
-    return info.get("grade", {})
+    log_end(success=success, steps=step, score=score, rewards=rewards)
+    return grade
 
 
 def main():
-    task_ids = requests.get(f"{API_BASE_URL}/tasks").json()["tasks"]
+    # Get available tasks
+    try:
+        task_ids = requests.get(f"{ENV_URL}/tasks").json().get("tasks", ["easy_001", "medium_001", "hard_001"])
+    except Exception:
+        task_ids = ["easy_001", "medium_001", "hard_001"]
+
     results = {}
+    for tid in task_ids:
+        results[tid] = run_task(tid)
 
-    for task_id in task_ids:
-        results[task_id] = run_task(task_id)
-
-    print(f"\n{'='*60}")
-    print("BASELINE RESULTS SUMMARY")
-    print(f"{'='*60}")
-    for task_id, g in results.items():
+    print(f"\n{'='*60}", flush=True)
+    print("BASELINE RESULTS SUMMARY", flush=True)
+    print(f"{'='*60}", flush=True)
+    for tid, g in results.items():
         if g:
-            print(f"  {task_id}: score={g.get('final_score', 'N/A')} "
-                  f"(P={g.get('precision','?')} R={g.get('recall','?')} F1={g.get('f1','?')})")
+            print(f"  {tid}: score={g.get('final_score','N/A')} (P={g.get('precision','?')} R={g.get('recall','?')} F1={g.get('f1','?')})", flush=True)
         else:
-            print(f"  {task_id}: no grade returned")
+            print(f"  {tid}: no grade", flush=True)
 
 
 if __name__ == "__main__":
