@@ -4,12 +4,22 @@ try:
 except Exception as e:
     raise ImportError("openenv is required. Install with: pip install openenv-core[core]") from e
 
+import sys
+import os
+
+# Ensure the project root and server dir are on sys.path for all launch modes
+_this_dir = os.path.dirname(os.path.abspath(__file__))
+_project_root = os.path.dirname(_this_dir)
+for _p in (_project_root, _this_dir):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
 try:
     from ..models import PRReviewAction, PRReviewObservation
     from .pr_review_env_environment import PRReviewEnvironment
 except (ImportError, ModuleNotFoundError):
     from models import PRReviewAction, PRReviewObservation
-    from server.pr_review_env_environment import PRReviewEnvironment
+    from pr_review_env_environment import PRReviewEnvironment
 
 app = create_app(
     PRReviewEnvironment,

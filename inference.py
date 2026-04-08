@@ -9,30 +9,37 @@ import requests
 from typing import Optional, List
 from openai import OpenAI
 
-API_BASE_URL = os.getenv("API_BASE_URL") or "https://api.groq.com/openai/v1"
-MODEL_NAME = os.getenv("MODEL_NAME") or "llama-3.3-70b-versatile"
-HF_TOKEN = os.getenv("HF_TOKEN") or ""
+API_BASE_URL = os.getenv("API_BASE_URL")  # None means use OpenAI default
+MODEL_NAME = os.getenv("MODEL_NAME") or "gpt-4o-mini"
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY") or os.getenv("HF_TOKEN") or ""
 ENV_URL = os.getenv("ENV_URL") or "https://sugunasri-pr-review-env.hf.space"
 BENCHMARK = os.getenv("PR_REVIEW_ENV_BENCHMARK", "pr_review_env")
-MAX_STEPS = 25
+MAX_STEPS = 40
 TEMPERATURE = 0.2
 MAX_TOKENS = 512
 SUCCESS_SCORE_THRESHOLD = 0.1
 
-client = OpenAI(base_url=API_BASE_URL, api_key=HF_TOKEN)
+# Only pass base_url when using a non-OpenAI provider (e.g. Groq)
+if API_BASE_URL:
+    client = OpenAI(base_url=API_BASE_URL, api_key=OPENAI_API_KEY)
+else:
+    client = OpenAI(api_key=OPENAI_API_KEY)
 
 SYSTEM_PROMPT = textwrap.dedent("""
     You are an expert code reviewer. You review pull requests and identify bugs.
     You MUST respond with a single JSON object (no markdown) matching one of:
-    - {"type":"mark_bug","file":"<filename>","line":<int>,"description":"<issue>","severity":"<critical|high|medium|low|info>"}
     - {"type":"suggest_fix","file":"<filename>","line":<int>,"description":"<issue>","fix_patch":"<fix>","severity":"<critical|high|medium|low|info>"}
+    - {"type":"mark_bug","file":"<filename>","line":<int>,"description":"<issue>","severity":"<critical|high|medium|low|info>"}
     - {"type":"add_comment","description":"<feedback>"}
     - {"type":"finish_review"}
     RULES:
-    1. NEVER report the same bug twice. Check your previous actions.
-    2. Look for: security flaws, logic errors, race conditions, edge cases, performance issues.
-    3. Prefer suggest_fix over mark_bug. Set severity accurately.
-    4. Call finish_review only after finding all bugs.
+    1. NEVER report the same bug twice, even at a different line number. If you already reported a bug in a function, do NOT report it again.
+    2. Each action MUST target a DIFFERENT function/method in a DIFFERENT file than your previous actions.
+    3. If your previous action got reward <= 0 (WRONG), move to a COMPLETELY DIFFERENT file and function.
+    4. Look for: security flaws, logic errors, race conditions, edge cases, performance issues, cross-file issues.
+    5. Prefer suggest_fix over mark_bug — it earns more reward. Always include fix_patch.
+    6. Some files may be bug-free. Do not force bugs where none exist.
+    7. Call finish_review when you cannot find any NEW bugs in DIFFERENT locations.
     Respond with JSON only.
 """).strip()
 
@@ -137,16 +144,26 @@ def run_task(task_id: str, seed: int) -> dict:
     step = 0
     done = False
     score = 0.0
+    consecutive_wrong = 0
 
     while not done and step < MAX_STEPS:
         step += 1
         action = get_model_action(obs, step)
 
-        # Dedup
-        akey = f"{action.get('file')}:{action.get('line')}:{action.get('type')}"
-        if akey in seen and action.get("type") in ("mark_bug", "suggest_fix"):
-            action = {"type": "finish_review"}
-        seen.add(akey)
+        # Track original action type before dedup may change it
+        original_type = action.get("type")
+
+        # Dedup: treat any bug within ±10 lines of a previously reported bug on the same file as a duplicate
+        if original_type in ("mark_bug", "suggest_fix") and action.get("file") and action.get("line"):
+            dominated = False
+            for sf, sl in seen:
+                if sf == action["file"] and abs(sl - action["line"]) <= 10:
+                    dominated = True
+                    break
+            if dominated:
+                action = {"type": "finish_review"}
+            else:
+                seen.add((action["file"], action["line"]))
 
         action_str = json.dumps(action, separators=(",", ":"))
 
@@ -161,6 +178,28 @@ def run_task(task_id: str, seed: int) -> dict:
             rewards.append(reward)
 
             log_step(step=step, action=action_str, reward=reward, done=done, error=None)
+
+            # Bail out after 3 consecutive wrong answers to avoid wasting steps
+            if reward <= 0 and original_type in ("mark_bug", "suggest_fix"):
+                consecutive_wrong += 1
+            else:
+                consecutive_wrong = 0
+            if consecutive_wrong >= 3 and not done:
+                # Force finish
+                try:
+                    r = requests.post(f"{ENV_URL}/step", json={"action": {"type": "finish_review"}})
+                    r.raise_for_status()
+                    result = r.json()
+                    obs = result.get("observation", result)
+                    fin_reward = result.get("reward", obs.get("reward", 0.0))
+                    rewards.append(fin_reward)
+                    done = True
+                    step += 1
+                    log_step(step=step, action='{"type":"finish_review"}', reward=fin_reward, done=True, error=None)
+                    grade_info = obs.get("grade_info", {})
+                    score = grade_info.get("final_score", 0.0)
+                except Exception:
+                    done = True
 
             if done:
                 grade_info = obs.get("grade_info", {})
@@ -179,6 +218,8 @@ def main():
         ("easy_001", 0),
         ("medium_001", 1),
         ("hard_001", 2),
+        ("very_hard_001", 3),
+        ("extreme_001", 4),
     ]
 
     results = []

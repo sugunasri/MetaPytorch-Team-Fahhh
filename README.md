@@ -33,11 +33,13 @@ The agent receives: `task_id`, `difficulty`, `pr_title`, `pr_description`, `file
 
 ## Tasks
 
-| ID | Difficulty | Files | Bugs | Categories |
-|----|-----------|-------|------|------------|
-| `easy_001` | Easy | 1 | 2 | security, edge_case |
-| `medium_001` | Medium | 2 | 4 | logic, edge_case |
-| `hard_001` | Hard | 3 | 5 | race_condition, performance, logic, edge_case |
+| ID | Difficulty | Files | Buggy / Clean | Total Lines | Bugs | Bug Density | Categories |
+|----|-----------|-------|---------------|-------------|------|-------------|------------|
+| `easy_001` | Easy | 2 | 1 / 1 | ~84 | 3 | ~1/28 | security, edge_case, logic |
+| `medium_001` | Medium | 4 | 2 / 2 | ~181 | 5 | ~1/36 | logic, edge_case |
+| `hard_001` | Hard | 6 | 3 / 2 + 1 JS | ~401 | 8 | ~1/50 | race_condition, performance, logic, edge_case, cross_file |
+| `very_hard_001` | Very Hard | 8 | 4 / 3 + 1 YAML | ~509 | 10 | ~1/50 | security, error_handling, logic, edge_case |
+| `extreme_001` | Extreme | 10 | 5 / 3 + 1 SQL + 1 TS | ~729 | 13 | ~1/56 | race_condition, security, logic, financial, data_integrity, cross_file, type_safety, error_handling |
 
 ## Reward Design
 
@@ -50,13 +52,17 @@ The agent receives: `task_id`, `difficulty`, `pr_title`, `pr_description`, `file
 
 Scoring: `0.35×F1 + 0.30×recall + 0.20×fix_quality + 0.15×severity_accuracy` → [0.0, 1.0]
 
-## Baseline Scores (Llama 3.3 70B via Groq)
+## Baseline Scores (gpt-4o-mini via OpenAI)
 
-| Task | Score | Precision | Recall | F1 |
-|------|-------|-----------|--------|----|
-| easy_001 | 0.667 | 0.20 | 1.00 | 0.333 |
-| medium_001 | 0.746 | 0.50 | 1.00 | 0.667 |
-| hard_001 | 0.619 | 0.29 | 0.80 | 0.421 |
+_Run `python inference.py` to reproduce. Scores may vary slightly due to LLM non-determinism._
+
+| Task | Score |
+|------|-------|
+| easy_001 | 0.568 |
+| medium_001 | 0.338 |
+| hard_001 | 0.423 |
+| very_hard_001 | TBD |
+| extreme_001 | TBD |
 
 ## Setup
 
@@ -68,11 +74,20 @@ cd server && uvicorn app:app --host 0.0.0.0 --port 8000
 ## Inference
 
 ```bash
-export API_BASE_URL=https://api.groq.com/openai/v1
-export MODEL_NAME=llama-3.3-70b-versatile
-export HF_TOKEN=your-api-key
+export OPENAI_API_KEY=your-openai-api-key
 export ENV_URL=https://sugunasri-pr-review-env.hf.space
 python inference.py
+```
+
+Optionally override model/provider:
+
+```bash
+# Use a different model
+export MODEL_NAME=gpt-4o
+
+# Use Groq instead of OpenAI
+export API_BASE_URL=https://api.groq.com/openai/v1
+export MODEL_NAME=llama-3.3-70b-versatile
 ```
 
 ## Docker
