@@ -30,6 +30,16 @@ app = create_app(
 )
 
 
+@app.get("/")
+def root():
+    return {
+        "name": "PR Review Environment",
+        "version": "0.1.0",
+        "endpoints": ["/reset", "/step", "/state", "/health"],
+        "tasks": ["easy_001", "medium_001", "hard_001", "very_hard_001", "extreme_001"],
+    }
+
+
 def main(host: str = "0.0.0.0", port: int = 8000):
     import uvicorn
     uvicorn.run(app, host=host, port=port)
