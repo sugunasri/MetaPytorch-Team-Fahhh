@@ -19,6 +19,13 @@ TEMPERATURE = 0.2
 MAX_TOKENS = 512
 SUCCESS_SCORE_THRESHOLD = 0.1
 
+
+def clamp_score(score: float) -> float:
+    """Ensure score is strictly between 0 and 1 (exclusive)."""
+    if score <= 0.0 or score >= 1.0:
+        return min(0.999, max(0.001, score))
+    return score
+
 # Only pass base_url when using a non-OpenAI provider (e.g. Groq)
 if API_BASE_URL:
     client = OpenAI(base_url=API_BASE_URL, api_key=OPENAI_API_KEY)
@@ -143,7 +150,7 @@ def run_task(task_id: str, seed: int) -> dict:
     seen = set()
     step = 0
     done = False
-    score = 0.0
+    score = 0.001
     consecutive_wrong = 0
 
     while not done and step < MAX_STEPS:
@@ -197,17 +204,18 @@ def run_task(task_id: str, seed: int) -> dict:
                     step += 1
                     log_step(step=step, action='{"type":"finish_review"}', reward=fin_reward, done=True, error=None)
                     grade_info = obs.get("grade_info", {})
-                    score = grade_info.get("final_score", 0.0)
+                    score = grade_info.get("final_score", 0.001)
                 except Exception:
                     done = True
 
             if done:
                 grade_info = obs.get("grade_info", {})
-                score = grade_info.get("final_score", 0.0)
+                score = grade_info.get("final_score", 0.001)
         except Exception as exc:
             rewards.append(0.0)
             log_step(step=step, action=action_str, reward=0.0, done=False, error=str(exc))
 
+    score = clamp_score(score)
     success = score > SUCCESS_SCORE_THRESHOLD
     log_end(success=success, steps=step, score=score, rewards=rewards)
     return {"task_id": task_id, "score": score}

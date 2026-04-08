@@ -1104,7 +1104,7 @@ def _severity_score(action_sev, bug_sev):
 def grade_actions(actions, ground_truth):
     bug_actions = [a for a in actions if a.get("type") in ("mark_bug", "suggest_fix")]
     if not ground_truth:
-        return {"precision": 1.0, "recall": 1.0, "f1": 1.0, "fix_score": 1.0, "severity_accuracy": 1.0, "final_score": 1.0, "details": {}}
+        return {"precision": 1.0, "recall": 1.0, "f1": 1.0, "fix_score": 1.0, "severity_accuracy": 1.0, "final_score": 0.999, "details": {}}
 
     matched = set()
     tp = 0
@@ -1132,7 +1132,7 @@ def grade_actions(actions, ground_truth):
     f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
     fix_score = sum(fix_scores) / len(fix_scores) if fix_scores else 0.0
     sev_acc = sum(sev_scores) / len(sev_scores) if sev_scores else 0.0
-    final = round(min(1.0, max(0.0, 0.35 * f1 + 0.30 * recall + 0.20 * fix_score + 0.15 * sev_acc)), 4)
+    final = round(min(0.999, max(0.001, 0.35 * f1 + 0.30 * recall + 0.20 * fix_score + 0.15 * sev_acc)), 4)
 
     return {
         "precision": round(precision, 4), "recall": round(recall, 4), "f1": round(f1, 4),
@@ -1229,6 +1229,10 @@ class PRReviewEnvironment(Environment):
         grade_info = {}
         if done:
             grade_info = grade_actions([a["action"] for a in _shared.action_history], gt)
+            # Safety clamp: score must be strictly between 0 and 1
+            fs = grade_info.get("final_score", 0.5)
+            if fs <= 0.0 or fs >= 1.0:
+                grade_info["final_score"] = min(0.999, max(0.001, fs))
             grade_info["cumulative_reward"] = round(_shared.cumulative_reward, 4)
 
         return PRReviewObservation(
